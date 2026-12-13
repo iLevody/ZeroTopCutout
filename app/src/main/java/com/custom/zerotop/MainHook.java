@@ -1,9 +1,11 @@
 package com.custom.zerotop;
 
 import android.app.Activity;
+import android.content.res.Resources;
+import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
-import android.view.View;
+import android.view.DisplayCutout;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -11,12 +13,13 @@ import android.view.WindowManager;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
-    private static void enforceHideStatusBar(Window window) {
+    private static void applyFirstVersionStyle(Window window) {
         if (window == null) return;
 
         WindowManager.LayoutParams lp = window.getAttributes();
@@ -38,38 +41,88 @@ public class MainHook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        if ("android".equals(lpparam.packageName) || 
+        if ("android".equals(lpparam.packageName) ||
             "com.android.systemui".equals(lpparam.packageName) ||
             lpparam.packageName.startsWith("com.android.providers.")) {
             return;
         }
 
+        // 1. 状态栏高度资源彻底归零（第一版核心逻辑）
+        XC_MethodHook zeroDimenHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                int id = (int) param.args[0];
+                if (id != 0) {
+                    try {
+                        Resources res = (Resources) param.thisObject;
+                        String name = res.getResourceEntryName(id);
+                        if ("status_bar_height".equals(name) ||
+                            "status_bar_height_portrait".equals(name) ||
+                            "status_bar_height_landscape".equals(name)) {
+                            param.setResult(0);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        };
+        XposedHelpers.findAndHookMethod(Resources.class, "getDimensionPixelSize", int.class, zeroDimenHook);
+        XposedHelpers.findAndHookMethod(Resources.class, "getDimensionPixelOffset", int.class, zeroDimenHook);
+        XposedHelpers.findAndHookMethod(Resources.class, "getDimension", int.class, new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                int id = (int) param.args[0];
+                if (id != 0) {
+                    try {
+                        Resources res = (Resources) param.thisObject;
+                        if ("status_bar_height".equals(res.getResourceEntryName(id))) {
+                            param.setResult(0f);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        });
+
+        // 2. 屏蔽挖孔区域与所有旧版顶部 Inset
+        XposedHelpers.findAndHookMethod(WindowInsets.class, "getDisplayCutout", XC_MethodReplacement.returnConstant(null));
+        XposedHelpers.findAndHookMethod(WindowInsets.class, "getSystemWindowInsetTop", XC_MethodReplacement.returnConstant(0));
+        XposedHelpers.findAndHookMethod(WindowInsets.class, "getStableInsetTop", XC_MethodReplacement.returnConstant(0));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            XposedHelpers.findAndHookMethod(DisplayCutout.class, "getSafeInsetTop", XC_MethodReplacement.returnConstant(0));
+            XposedHelpers.findAndHookMethod(DisplayCutout.class, "getBoundingRectTop", XC_MethodReplacement.returnConstant(new android.graphics.Rect(0, 0, 0, 0)));
+        }
+
+        // 3. Android 11+ Insets 顶部数值归零（保持输入法底部高度不动）
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            XC_MethodHook insetsHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    int typeMask = (int) param.args[0];
+                    int targetMask = WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout();
+                    if ((typeMask & targetMask) != 0) {
+                        Insets orig = (Insets) param.getResult();
+                        if (orig != null && orig.top > 0) {
+                            param.setResult(Insets.of(orig.left, 0, orig.right, orig.bottom));
+                        }
+                    }
+                }
+            };
+            XposedHelpers.findAndHookMethod(WindowInsets.class, "getInsets", int.class, insetsHook);
+            XposedHelpers.findAndHookMethod(WindowInsets.class, "getInsetsIgnoringVisibility", int.class, insetsHook);
+        }
+
+        // 4. Activity 启动、恢复、切换焦点时强制沉浸（不触碰 DecorView 监听器）
         XC_MethodHook activityHook = new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 Activity activity = (Activity) param.thisObject;
-                Window window = activity.getWindow();
-                enforceHideStatusBar(window);
-
-                if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    View decorView = window.getDecorView();
-                    if (decorView != null && decorView.getTag(0x7f009999) == null) {
-                        decorView.setTag(0x7f009999, Boolean.TRUE);
-                        decorView.setOnApplyWindowInsetsListener((v, insets) -> {
-                            if (insets.isVisible(WindowInsets.Type.statusBars())) {
-                                enforceHideStatusBar(window);
-                            }
-                            return v.onApplyWindowInsets(insets);
-                        });
-                    }
-                }
+                applyFirstVersionStyle(activity.getWindow());
             }
         };
-
         XposedHelpers.findAndHookMethod(Activity.class, "onCreate", Bundle.class, activityHook);
         XposedHelpers.findAndHookMethod(Activity.class, "onResume", activityHook);
         XposedHelpers.findAndHookMethod(Activity.class, "onWindowFocusChanged", boolean.class, activityHook);
 
+        // 5. 阻止应用/输入法在切页或搜索时主动把状态栏图标重新唤起
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             XposedHelpers.findAndHookMethod(
                 "android.view.InsetsController",
