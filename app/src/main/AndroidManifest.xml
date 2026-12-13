@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="ZeroTop 强制去顶栏留白">
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription" android:value="强制将目标App状态栏与挖孔安全区清零" />
+        <meta-data android:name="xposedminversion" android:value="82" />
+    </application>
+</manifest>
